@@ -86,6 +86,28 @@ const MAX_STUB = 1200
 const MAX_COLD_STUB = 500
 const MAX_LINE = 160
 const MAX_SESSIONS = 64
+/** Upper bound for any counting option coming from user config. */
+const MAX_COUNT = 10_000
+
+/** A usable number, or the fallback — guards NaN and non-numbers; ±Infinity is clamped later. */
+function num(value: unknown, fallback: number): number {
+  return typeof value === "number" && !Number.isNaN(value) ? value : fallback
+}
+
+/** A counting option: floored, clamped to [min, MAX_COUNT]; Infinity saturates at MAX_COUNT. */
+function countOption(value: unknown, fallback: number, min = 0): number {
+  return Math.min(MAX_COUNT, Math.max(min, Math.floor(num(value, fallback))))
+}
+
+/** A boolean flag: only a real boolean is honoured, anything else takes the default. */
+function flag(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback
+}
+
+/** Non-negative integer line count for the stub builders (defensive over raw values). */
+function lineCount(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
+}
 
 /** Tool-call inputs that are safe to elide once the call is old. */
 const ELIDE: Record<string, string[]> = {
@@ -144,25 +166,27 @@ export function hashText(text: string): string {
  * `headLines` and last `tailLines`. Memory is O(head + tail) — never one entry per line.
  */
 function scanLines(text: string, headLines: number, tailLines: number) {
+  const head = lineCount(headLines)
+  const tail = lineCount(tailLines)
   const headStart: number[] = []
   const headEnd: number[] = []
   const tailStart: number[] = []
   const tailEnd: number[] = []
-  if (tailLines > 0) {
-    tailStart.length = tailLines
-    tailEnd.length = tailLines
+  if (tail > 0) {
+    tailStart.length = tail
+    tailEnd.length = tail
   }
   let count = 0
   let start = 0
   for (;;) {
     const nl = text.indexOf("\n", start)
     const end = nl === -1 ? text.length : nl
-    if (count < headLines) {
+    if (count < head) {
       headStart.push(start)
       headEnd.push(end)
     }
-    if (tailLines > 0) {
-      const slot = count % tailLines
+    if (tail > 0) {
+      const slot = count % tail
       tailStart[slot] = start
       tailEnd[slot] = end
     }
@@ -180,20 +204,22 @@ function sliceLines(text: string, starts: number[], ends: number[]): string[] {
 }
 
 export function buildStub(name: string, text: string, headLines: number, tailLines: number): string {
-  const { count, headStart, headEnd, tailStart, tailEnd } = scanLines(text, headLines, tailLines)
-  const head = sliceLines(text, headStart, headEnd)
-  // Ring slots wrap once count >= tailLines; read the last `take` lines in order.
-  const take = Math.min(count, tailLines)
+  const head = lineCount(headLines)
+  const tail = lineCount(tailLines)
+  const { count, headStart, headEnd, tailStart, tailEnd } = scanLines(text, head, tail)
+  const keptHead = sliceLines(text, headStart, headEnd)
+  // Ring slots wrap once count >= tail; read the last `take` lines in order.
+  const take = Math.min(count, tail)
   const orderedTail: string[] = []
   for (let k = 0; k < take; k += 1) {
-    const slot = (count - take + k) % tailLines
+    const slot = (count - take + k) % tail
     orderedTail.push(clip(text.slice(tailStart[slot], tailEnd[slot])))
   }
-  const omitted = Math.max(0, count - head.length - orderedTail.length)
+  const omitted = Math.max(0, count - keptHead.length - orderedTail.length)
   const body = [
     `[pruned] ${name}: ${count} lines / ${text.length} chars removed from this request.`,
     `Head and tail kept below; re-run the tool if you need the exact full output.`,
-    ...head,
+    ...keptHead,
     omitted > 0 ? `… [${omitted} lines omitted] …` : "",
     ...orderedTail,
   ]
@@ -214,25 +240,29 @@ export function buildColdStub(name: string, text: string, coldLines: number): st
 }
 
 export function normalizeOptions(raw?: PruneOptions): NormalizedOptions {
-  const agents = raw?.agents ? [...raw.agents] : [...DEFAULT_AGENTS]
-  const keepSteps = Math.max(0, raw?.keepSteps ?? 8)
-  const coldAfterRaw = Math.max(0, raw?.coldAfterSteps ?? 24)
+  const agents =
+    raw?.agents && Array.isArray(raw.agents)
+      ? raw.agents.filter((agent): agent is string => typeof agent === "string")
+      : [...DEFAULT_AGENTS]
+  const keepSteps = countOption(raw?.keepSteps, 8)
+  const coldAfterRaw = countOption(raw?.coldAfterSteps, 24)
   const coldAfter = coldAfterRaw > keepSteps ? coldAfterRaw : 0
+  const price = num(raw?.cacheReadPrice, 0.2)
   return {
     agents,
     keepSteps,
     coldAfterSteps: coldAfter,
-    coldLines: Math.max(0, raw?.coldLines ?? 3),
-    minChars: Math.max(0, raw?.minChars ?? 1200),
-    headLines: Math.max(0, raw?.headLines ?? 12),
-    tailLines: Math.max(0, raw?.tailLines ?? 3),
-    batchSteps: Math.max(1, raw?.batchSteps ?? 8),
-    pruneReasoning: raw?.pruneReasoning ?? true,
-    cacheReadPrice: Math.min(1, Math.max(0, raw?.cacheReadPrice ?? 0.2)),
-    reuseSteps: Math.max(0, raw?.reuseSteps ?? 16),
-    minSteps: Math.max(0, raw?.minSteps ?? 24),
-    enabled: raw?.enabled ?? true,
-    debug: raw?.debug ?? false,
+    coldLines: countOption(raw?.coldLines, 3),
+    minChars: countOption(raw?.minChars, 1200),
+    headLines: countOption(raw?.headLines, 12),
+    tailLines: countOption(raw?.tailLines, 3),
+    batchSteps: countOption(raw?.batchSteps, 8, 1),
+    pruneReasoning: flag(raw?.pruneReasoning, true),
+    cacheReadPrice: Math.min(1, Math.max(0, price)),
+    reuseSteps: countOption(raw?.reuseSteps, 16),
+    minSteps: countOption(raw?.minSteps, 24),
+    enabled: flag(raw?.enabled, true),
+    debug: flag(raw?.debug, false),
   }
 }
 
