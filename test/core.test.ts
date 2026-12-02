@@ -1,8 +1,27 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { createPruner, __test } from "../src/core.ts"
+import { createPruner, __test, type Message, type PruneOptions } from "../src/core.ts"
 
 const { buildStub, buildColdStub, clip } = __test
+
+/** History of `steps` assistant turns, each followed by a tool result of `size` chars. */
+function history(steps: number, size: number | string, name = "read"): Message[] {
+  const messages: Message[] = []
+  for (let s = 0; s < steps; s += 1) {
+    messages.push({ role: "assistant", content: [{ type: "text", text: `step ${s}` }] })
+    messages.push({
+      role: "tool",
+      content: [{ type: "tool-result", name, result: { value: typeof size === "number" ? "x".repeat(size) : size } }],
+    })
+  }
+  return messages
+}
+
+const result = (messages: Message[], step: number): any => (messages[step * 2 + 1].content as any[])[0].result.value
+const clone = <T>(value: T): T => structuredClone(value)
+
+/** Options that force a rewrite whenever the gates let one through. */
+const alwaysRewrite: PruneOptions = { minSteps: 0, batchSteps: 1, cacheReadPrice: 1, reuseSteps: 0 }
 
 test("buildStub keeps head and tail, reports omitted count", () => {
   const text = Array.from({ length: 30 }, (_, i) => `line${i}`).join("\n")
@@ -57,4 +76,45 @@ test("createPruner normalizes defaults", () => {
     debug: false,
   })
   assert.equal(createPruner({ coldAfterSteps: 5 }).options.coldAfterSteps, 0)
+})
+
+test("keeps newest keepSteps assistant steps verbatim", () => {
+  const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
+  const messages = history(12, 2000)
+  pruner.prune({ agent: "build", messages })
+  assert.ok(result(messages, 0).includes("[pruned] read:"), "oldest stubbed")
+  assert.ok(result(messages, 2).includes("[pruned] read:"), "older stubbed")
+  for (let s = 4; s < 12; s += 1) assert.equal(result(messages, s), "x".repeat(2000), `step ${s} kept`)
+})
+
+test("cold stub after coldAfterSteps", () => {
+  const pruner = createPruner({ ...alwaysRewrite, coldAfterSteps: 24 })
+  const messages = history(30, 2000)
+  pruner.prune({ agent: "build", messages })
+  assert.ok(result(messages, 0).includes("cold — re-run if needed"), result(messages, 0))
+})
+
+test("minChars leaves small results alone", () => {
+  const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
+  const messages = history(12, 500)
+  pruner.prune({ agent: "build", messages })
+  assert.equal(result(messages, 0), "x".repeat(500))
+})
+
+test("stub skipped when not a real saving", () => {
+  const text = Array.from({ length: 13 }, () => "x".repeat(100)).join("\n")
+  const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
+  const messages = history(12, text)
+  pruner.prune({ agent: "build", messages })
+  assert.equal(result(messages, 0), text)
+})
+
+test("replay is byte-identical", () => {
+  const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
+  const original = history(20, 2000)
+  const first = clone(original)
+  pruner.prune({ agent: "build", sessionID: "s1", messages: first })
+  const second = clone(original)
+  pruner.prune({ agent: "build", sessionID: "s1", messages: second })
+  assert.deepEqual(second, first)
 })
