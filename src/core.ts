@@ -386,6 +386,9 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
   }
 
   const prune = (event: PruneEvent): PruneResult => {
+    if (!(event as unknown) || typeof (event as unknown) !== "object") {
+      return { action: "ignored", before: 0, after: 0, pruned: 0, cold: 0, saved: 0 }
+    }
     const agent = event.agent ?? "unknown"
     const messages = (event as { messages?: unknown }).messages
     if (!Array.isArray(messages)) {
