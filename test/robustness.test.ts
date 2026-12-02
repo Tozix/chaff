@@ -119,6 +119,19 @@ test("empty sessionID is ignored without mutating or creating state", () => {
   assert.equal(pruner.totals().sessions, 0)
 })
 
+// F3: a missing/undefined session id is ignored just like an empty one — no state, no mutation.
+test("undefined sessionID is ignored without mutating or creating state", () => {
+  const pruner = createPruner({ ...alwaysRewrite })
+  const original = history(30, 2000)
+  const messages = clone(original)
+  const out = pruner.prune({ agent: "build", sessionID: undefined, messages })
+  assert.equal(out.action, "ignored")
+  assert.equal(out.saved, 0)
+  assert.equal(out.before, out.after)
+  assert.deepEqual(messages, original)
+  assert.equal(pruner.totals().sessions, 0)
+})
+
 // F3: an evicted session starts over; it is not handed its old stubs.
 test("evicted session does not get its old stubs", () => {
   const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })

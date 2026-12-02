@@ -37,7 +37,7 @@ test("non-array messages return ignored instead of throwing", () => {
     { agent: "build", messages: 42 },
   ]
   for (const event of events) {
-    const out = pruner.prune(event as any)
+    const out = pruner.prune({ sessionID: "s1", ...(event as any) })
     assert.equal(out.action, "ignored", JSON.stringify(event))
     assert.equal(out.before, 0)
     assert.equal(out.after, 0)
@@ -65,7 +65,7 @@ test("malformed parts and missing fields are skipped, pruner keeps going", () =>
   const malformed = messages.length
   messages.push(...history(30, 2000))
   const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
-  const out = pruner.prune({ agent: "build", messages })
+  const out = pruner.prune({ agent: "build", sessionID: "s1", messages })
   assert.equal(out.action, "rewrite")
   const firstValid = (messages[malformed + 1].content as any[])[0].result.value as string
   assert.ok(firstValid.includes("[pruned] read:"), "valid result after malformed ones still stubbed")
@@ -76,7 +76,7 @@ test("8 MB tool result stubs under the 1200-char cap without throwing", () => {
   ;(messages[1].content as any[])[0].result.value = "x".repeat(8_000_000)
   const pruner = createPruner({ ...alwaysRewrite, keepSteps: 8 })
   const started = performance.now()
-  const out = pruner.prune({ agent: "build", messages })
+  const out = pruner.prune({ agent: "build", sessionID: "s1", messages })
   const elapsed = performance.now() - started
   const stub = result(messages, 0) as string
   assert.equal(out.action, "rewrite")
@@ -87,17 +87,17 @@ test("8 MB tool result stubs under the 1200-char cap without throwing", () => {
 
 test("minChars boundary: exactly 1200 chars is pruned, 1199 is not", () => {
   const at = history(12, 1200)
-  assert.equal(createPruner({ ...alwaysRewrite, keepSteps: 8 }).prune({ agent: "build", messages: at }).action, "rewrite")
+  assert.equal(createPruner({ ...alwaysRewrite, keepSteps: 8 }).prune({ agent: "build", sessionID: "s1", messages: at }).action, "rewrite")
   assert.match(result(at, 0), /^\[pruned\] read:/, "1200 == minChars is pruned (>= semantics)")
 
   const below = history(12, 1199)
-  createPruner({ ...alwaysRewrite, keepSteps: 8 }).prune({ agent: "build", messages: below })
+  createPruner({ ...alwaysRewrite, keepSteps: 8 }).prune({ agent: "build", sessionID: "s1", messages: below })
   assert.equal(result(below, 0), "x".repeat(1199), "1199 < minChars untouched")
 })
 
 test("coldAfterSteps boundary: last cold result cold, next one warm", () => {
   const messages = history(30, 2000)
-  createPruner({ ...alwaysRewrite, keepSteps: 8, coldAfterSteps: 24 }).prune({ agent: "build", messages })
+  createPruner({ ...alwaysRewrite, keepSteps: 8, coldAfterSteps: 24 }).prune({ agent: "build", sessionID: "s1", messages })
   assert.ok(result(messages, 4).includes("cold — re-run if needed"), "step 4 is the last cold result")
   assert.ok(!result(messages, 5).includes("cold — re-run if needed"), "step 5 is warm")
   assert.match(result(messages, 5), /^\[pruned\] read:/, "step 5 still stubbed warm")
@@ -106,7 +106,7 @@ test("coldAfterSteps boundary: last cold result cold, next one warm", () => {
 test("guard boundary: exact equality rewrites (>= semantics)", () => {
   const base = history(30, 2000)
   const probe = createPruner({ ...alwaysRewrite, keepSteps: 8 })
-  const probeOut = probe.prune({ agent: "build", messages: clone(base) })
+  const probeOut = probe.prune({ agent: "build", sessionID: "s1", messages: clone(base) })
   // Only tool stubs changed, so the rewrite removed exactly `saving` chars.
   const saving = probeOut.before - probeOut.after
   assert.ok(saving > 0)
@@ -121,7 +121,7 @@ test("guard boundary: exact equality rewrites (>= semantics)", () => {
   assert.equal(sizeOf(messages), targetBefore, "constructed exact boundary")
 
   const pruner = createPruner({ minSteps: 0, batchSteps: 1, keepSteps: 8, cacheReadPrice: 0.5, reuseSteps: 1 })
-  const out = pruner.prune({ agent: "build", messages })
+  const out = pruner.prune({ agent: "build", sessionID: "s1", messages })
   assert.equal(out.action, "rewrite", "equality must not be skipped")
   assert.equal(out.saved, saving)
 })
@@ -150,7 +150,7 @@ test("undefined agent is ignored and messages stay deep-equal", () => {
   const pruner = createPruner()
   const original = history(30, 2000)
   const messages = clone(original)
-  const out = pruner.prune({ messages } as any)
+  const out = pruner.prune({ sessionID: "s1", messages } as any)
   assert.equal(out.action, "ignored")
   assert.equal(out.saved, 0)
   assert.equal(out.before, out.after)

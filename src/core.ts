@@ -471,16 +471,17 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
     if (!Array.isArray(messages)) {
       return { action: "ignored", before: 0, after: 0, pruned: 0, cold: 0, saved: 0 }
     }
-    const sessionKey = String(event.sessionID ?? "")
-    const session = sessionKey.slice(-8)
     const before = sizeOf(messages)
-    dbg(`hit agent=${agent} s=${session} messages=${messages.length}`)
-    // No session identity: nothing to key state on, so do not prune and do not create state.
-    // An explicitly empty id is treated the same as absent. (`undefined` is kept legacy: the
-    // unit tests call prune without a session; see NEEDS_SCOPE in the task report.)
-    if (typeof event.sessionID === "string" && event.sessionID.length === 0) {
+    // No session identity (absent, undefined or empty): state cannot be keyed per session and
+    // an empty key would mix every session into one bucket, handing one session another's
+    // stubs. Ignore without mutating or creating state.
+    const rawSession = event.sessionID
+    if (typeof rawSession !== "string" || rawSession.length === 0) {
       return { action: "ignored", before, after: before, pruned: 0, cold: 0, saved: 0 }
     }
+    const sessionKey = rawSession
+    const session = sessionKey.slice(-8)
+    dbg(`hit agent=${agent} s=${session} messages=${messages.length}`)
     if (!opts.agents.includes(agent)) {
       return { action: "ignored", before, after: before, pruned: 0, cold: 0, saved: 0 }
     }
