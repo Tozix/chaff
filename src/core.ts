@@ -365,6 +365,26 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
     return { applied, cold }
   }
 
+  // What a rewrite would remove from the tool results of [0, cutoff), in request chars. Only
+  // stubs not sent yet count: the sent ones are read from the cache either way. It plans what it
+  // measures, so a rewrite held back must drop those plans again.
+  const prunable = (messages: Message[], cutoff: number, memo: Memo, coldCutoff: number) => {
+    let saving = 0
+    const added: string[] = []
+    for (let i = 0; i < cutoff; i += 1) {
+      const message = messages[i]
+      if (!message || message.role !== "tool" || !Array.isArray(message.content)) continue
+      for (const [j, part] of (message.content as AnyPart[]).entries()) {
+        if (!part || part.type !== "tool-result") continue
+        const planned = stubFor(i, j, part, memo, true, coldCutoff)
+        if (!planned || !planned.fresh) continue
+        saving += Math.max(0, sizeOf(part.result) - JSON.stringify({ type: "text", value: planned.stub }).length)
+        added.push(planned.key)
+      }
+    }
+    return { saving, added }
+  }
+
   const prune = (event: PruneEvent): PruneResult => {
     const agent = event.agent ?? "unknown"
     const messages = (event as { messages?: unknown }).messages
@@ -377,6 +397,16 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
     dbg(`hit agent=${agent} s=${session} messages=${messages.length}`)
     if (!opts.agents.includes(agent)) {
       return { action: "ignored", before, after: before, pruned: 0, cold: 0, saved: 0 }
+    }
+
+    const finish = (action: PruneAction, applied: number, cold: number): PruneResult => {
+      const after = sizeOf(messages)
+      const saved = before - after
+      totalSaved += saved
+      if (action === "rewrite") rewrites += 1
+      else if (action === "replay") replays += 1
+      else if (action === "skip") skips += 1
+      return { action, before, after, pruned: applied, cold, saved }
     }
 
     // Index of the assistant message that starts the verbatim window.
@@ -392,7 +422,16 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
         break
       }
     }
+    if (cutoff <= 0) return finish("replay", 0, 0)
 
+    // Count frozen steps, so the batch gate is measured in steps, not messages.
+    let frozen = 0
+    let steps = 0
+    for (let i = 0; i < messages.length; i += 1) {
+      if (messages[i]?.role !== "assistant") continue
+      steps += 1
+      if (i < cutoff) frozen += 1
+    }
     const memo = stubs.get(sessionKey) ?? new Map<string, string>()
     // Between rewrites the pruned prefix goes out exactly as it did last time.
     const resend = (): { applied: number; cold: number } => {
@@ -400,21 +439,56 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
       return apply(messages, end, memo, coldCutoff, false)
     }
 
-    if (cutoff <= 0) {
-      const { applied, cold } = resend()
-      const after = sizeOf(messages)
-      replays += 1
-      return { action: "replay", before, after, pruned: applied, cold, saved: before - after }
+    // One disagreeing view may be a side request built from other messages: replay what still
+    // matches and keep the state. A second, longer view with the same head means the history
+    // really changed (compaction, revert, branch): the memo resets. The same view again is a retry.
+    if (intact(messages, memo)) {
+      oddViews.delete(sessionKey)
+      oddHead.delete(sessionKey)
+      oddLength.delete(sessionKey)
+    } else {
+      const head = `${messages[0]?.role}:${sizeOf(messages[0])}`
+      const grows = oddHead.get(sessionKey) === head && messages.length > (oddLength.get(sessionKey) ?? 0)
+      const strikes = grows ? (oddViews.get(sessionKey) ?? 0) + 1 : 1
+      oddViews.set(sessionKey, strikes)
+      oddHead.set(sessionKey, head)
+      oddLength.set(sessionKey, messages.length)
+      dbg(`odd agent=${agent} s=${session} strike=${strikes} frozen=${frozen}`)
+      if (strikes < 2) {
+        const { applied, cold } = resend()
+        return finish("replay", applied, cold)
+      }
+      dbg(`reset agent=${agent} s=${session} frozen=${frozen} last=${lastCutoff.get(sessionKey) ?? 0}`)
+      memo.clear()
+      stubEnd.delete(sessionKey)
+      lastCutoff.delete(sessionKey)
+      oddViews.delete(sessionKey)
+      oddHead.delete(sessionKey)
+      oddLength.delete(sessionKey)
     }
 
+    const last = lastCutoff.get(sessionKey) ?? 0
+    if (steps < opts.minSteps || frozen - last < opts.batchSteps) {
+      const { applied, cold } = resend()
+      return finish("replay", applied, cold)
+    }
+
+    const { saving, added } = prunable(messages, cutoff, memo, coldCutoff)
+    // A rewrite is one cache miss on everything it leaves verbatim (rest), paid uncached instead
+    // of from the cache. The new stubs were cached already: not sending them saves their cache
+    // price on this step and on each of the next `reuseSteps` steps.
+    const rest = before - saving
+    if (saving * opts.cacheReadPrice * (1 + opts.reuseSteps) < rest * (1 - opts.cacheReadPrice)) {
+      for (const key of added) memo.delete(key)
+      const { applied, cold } = resend()
+      return finish("skip", applied, cold)
+    }
+
+    lastCutoff.set(sessionKey, frozen)
     const { applied, cold } = apply(messages, cutoff, memo, coldCutoff, true)
     stubs.set(sessionKey, memo)
     stubEnd.set(sessionKey, cutoff)
-    lastCutoff.set(sessionKey, 0)
-    const after = sizeOf(messages)
-    totalSaved += before - after
-    rewrites += 1
-    return { action: "rewrite", before, after, pruned: applied, cold, saved: before - after }
+    return finish("rewrite", applied, cold)
   }
 
   return {
