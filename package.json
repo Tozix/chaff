@@ -37,9 +37,10 @@
   "types": "./src/index.ts",
   "files": [
     "src",
-    "docs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/how-it-works.md",
+    "docs/roadmap.md"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
