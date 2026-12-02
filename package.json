@@ -4,6 +4,26 @@
   "description": "Cache-aware context pruning for AI coding agents",
   "type": "module",
   "license": "MIT",
+  "author": "Tozix",
+  "keywords": [
+    "opencode",
+    "plugin",
+    "context",
+    "cache",
+    "tokens",
+    "pruning",
+    "agents",
+    "llm",
+    "prompt-cache"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tozix/chaff.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Tozix/chaff/issues"
+  },
+  "homepage": "https://github.com/Tozix/chaff#readme",
   "engines": {
     "node": ">=24"
   },
