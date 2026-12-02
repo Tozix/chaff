@@ -95,6 +95,11 @@ Every option and its default:
 | `enabled` | `true` | Set `false` to disable the plugin. |
 | `debug` | `false` | Write a debug log to `os.tmpdir()/chaff.log`. |
 
+`prune` requires a `sessionID`; OpenCode always passes one. A call without it is
+`ignored` and creates no state, so one session's stubs never leak into another.
+`totals().sessions` reports how many sessions currently hold state (bounded to
+64 by an LRU).
+
 ## How it works
 
 The guard math, the prefix-cache model, replay determinism, and the odd-view

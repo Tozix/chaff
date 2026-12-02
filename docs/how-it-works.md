@@ -101,6 +101,41 @@ The "head" is the first message's role and size (`role:size`). A second view
 that grew but kept the same head is treated as a real history change; an
 identical repeat is treated as noise.
 
+## Session state
+
+All memo and odd-view state lives under a `sessionID`. The pruner keeps at most
+64 sessions, evicting the least recently used one when a 65th appears, so a
+long-lived process does not leak per-session state forever. A call with no
+`sessionID` (absent, `undefined`, or empty) is `ignored` before any state is
+touched: an empty key would mix every session into one bucket and hand one
+session another's stubs. Because OpenCode always sends a stable `sessionID`,
+this only matters for adapters that have to synthesise one.
+
+`totals().sessions` reports how many sessions currently hold state.
+
+## Public result shape
+
+Every `prune` call returns a `PruneResult`:
+
+```
+{ action, before, after, pruned, cold, saved }
+```
+
+- `action` — `"rewrite" | "replay" | "skip" | "ignored"`.
+- `before` / `after` — char sizes of the message array before and after.
+- `pruned` — parts carrying a stub this call, whether freshly planned or replayed.
+- `cold` — how many of those are cold stubs.
+- `saved` — `before − after`, in characters.
+
+`totals()` returns process-wide counters:
+
+```
+{ saved, rewrites, replays, skips, sessions }
+```
+
+`saved` is cumulative characters removed; `rewrites`, `replays`, and `skips`
+count each action type; `sessions` is the current number of live sessions.
+
 ## What is never touched
 
 - **Persisted history.** `opencode.db` and the stored messages are never
