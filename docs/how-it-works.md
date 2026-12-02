@@ -17,8 +17,10 @@ So a rewrite has two effects:
 
 - It **saves** the characters of the stubbed text on this and every following
   request until the next rewrite.
-- It **costs** one cache miss on every character left verbatim *after the first
-  change*.
+- It **costs** one cache miss on everything left verbatim in the message array.
+  That is `before − saving`: the whole array minus what the new stubs remove, not
+  only the tail after the first change. This is a conservative upper bound — see
+  below for why.
 
 `chaff` only rewrites when the future savings outweigh that one miss.
 
@@ -34,6 +36,10 @@ Therefore:
 
 - `PruneEvent` carries `messages` only.
 - `before` / `after` / `rest` / `saving` are all measured over the message array.
+- `rest = before − saving` still includes every message left verbatim, so it is
+  an **upper bound** on the real miss, not an exact figure: `system` and `tools`
+  sit before `messages` and stay cached, so the true miss is smaller. Overstating
+  the miss is safe: the guard can only get stricter, never laxer.
 - This is intentional. Do not include `system`/`tools` in the guard; a
   contributor who does will fail the guard tests.
 
@@ -45,8 +51,10 @@ A rewrite is accepted only when:
 saving × cacheReadPrice × (1 + reuseSteps) ≥ rest × (1 − cacheReadPrice)
 ```
 
-- `saving` — characters removed by the planned stubs.
-- `rest` — characters left verbatim after the first change (the miss tail).
+- `saving` — characters the new stubs remove from `messages`.
+- `rest` — `before − saving`: everything that stays verbatim in `messages` and is
+  re-read uncached after the rewrite. This is an upper bound on the miss, because
+  `system` and `tools` come before `messages` and remain cached.
 - `cacheReadPrice` — cache-read price as a fraction of the input price.
 - `reuseSteps` — how many following steps the rewrite is assumed to pay off over.
 
@@ -65,10 +73,10 @@ right = rest   × 0.8
 
 So a rewrite pays when `3.4 × saving ≥ 0.8 × rest`, i.e. `saving ≥ 0.235 × rest`.
 
-- `rest = 100 000` chars, `saving = 30 000` chars → left `102 000`,
-  right `80 000` → rewrite.
-- `rest = 100 000` chars, `saving = 10 000` chars → left `34 000`,
-  right `80 000` → **skip**; nothing is sent that was not already sent.
+- `rest = 100 000` chars (`before = 130 000`, `saving = 30 000`) → left
+  `102 000`, right `80 000` → rewrite.
+- `rest = 100 000` chars (`before = 110 000`, `saving = 10 000`) → left
+  `34 000`, right `80 000` → **skip**; nothing is sent that was not already sent.
 
 The guard runs on the planned stubs before anything is applied. If it refuses,
 the plan is dropped and the previous stubs (if any) are re-sent unchanged.
@@ -93,13 +101,16 @@ it stubbed. When it does not, that is an *odd view*:
 
 | Situation | What chaff does |
 |---|---|
-| First disagreement — a memoised result's content changed | Replay only. Count one strike; do not rewrite yet. |
+| First disagreement — a memoised result's content changed | `replay` only. Count one strike; do not rewrite yet. |
 | Second view, growing, **same head** | The history really changed: reset the memo. The next prune plans fresh stubs. |
-| Same view seen again (a retry) | Ignored — a repeated identical view is a retry, not a second strike. |
+| Same view seen again (a retry) | `replay` — the view is re-sent as-is. No new strike, no reset. |
 
 The "head" is the first message's role and size (`role:size`). A second view
 that grew but kept the same head is treated as a real history change; an
-identical repeat is treated as noise.
+identical repeat is a retry and only replays.
+
+`ignored` is a different outcome, reserved for two cases: an agent not listed in
+`agents`, and an event with no `sessionID`. An odd view never returns `ignored`.
 
 ## Session state
 

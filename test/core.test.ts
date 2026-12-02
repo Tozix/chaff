@@ -217,3 +217,10 @@ test("write/edit payload elided once old", () => {
   const call = (messages[0].content as any[]).find((p) => p.type === "tool-call")
   assert.equal(call.input.content, "[elided 500 chars — already applied]")
 })
+
+test("cold stub is capped at 500 chars", () => {
+  const text = Array.from({ length: 200 }, () => "x".repeat(200)).join("\n")
+  const stub = buildColdStub("read", text, 3)
+  assert.ok(stub.length <= 501, `stub ${stub.length}`)
+  assert.ok(stub.includes("cold — re-run if needed"), stub.slice(0, 120))
+})

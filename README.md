@@ -52,15 +52,23 @@ not tokens, and not money.
 Requires **Node 24+** (OpenCode host). MIT. Zero runtime dependencies except
 `@opencode/plugin`.
 
+The package is not yet published to npm. Install it straight from GitHub:
+
+```
+opencode plugin add github:Tozix/chaff@main
+```
+
+Once it is published, the npm form will work too:
+
 ```
 opencode plugin add chaff
 ```
 
-Or add it to `opencode.json` by hand:
+Or add it to `opencode.json` by hand (the GitHub form today):
 
 ```json
 {
-  "plugins": ["chaff"]
+  "plugins": ["github:Tozix/chaff@main"]
 }
 ```
 

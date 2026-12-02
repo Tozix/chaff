@@ -14,8 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   detection.
 - Package and option names are compatible with `context-prune`, so migrating is
   a package-name change.
-- Memo keys include an FNV-1a hash of the replaced content (not just length and
-  edges), so a stale stub is never replayed when text of the same length changes.
+- Memo keys combine position, tool name, length, 24 characters from each edge,
+  and a 32-bit FNV-1a hash of the replaced content. A same-length text change is
+  almost always detected; a theoretical hash collision is possible but would also
+  have to match every other key component to replay a stale stub.
 - Stubs are built in a single pass without materialising every line: memory is
   O(head + tail), and scanning 2M lines takes about 32 ms.
 - Session state is bounded to an LRU of 64 sessions; a call without a
