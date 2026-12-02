@@ -77,7 +77,7 @@ export interface PruneResult {
 export interface Pruner {
   /** Mutates event.messages in place and reports what happened. */
   prune(event: PruneEvent): PruneResult
-  totals(): { saved: number; rewrites: number; replays: number; skips: number }
+  totals(): { saved: number; rewrites: number; replays: number; skips: number; sessions: number }
   options: NormalizedOptions
 }
 
@@ -85,6 +85,7 @@ const DEFAULT_AGENTS = ["lead", "build", "general", "tester"]
 const MAX_STUB = 1200
 const MAX_COLD_STUB = 500
 const MAX_LINE = 160
+const MAX_SESSIONS = 64
 
 /** Tool-call inputs that are safe to elide once the call is old. */
 const ELIDE: Record<string, string[]> = {
@@ -128,17 +129,73 @@ export function clip(line: string): string {
   return line.length > MAX_LINE ? `${line.slice(0, MAX_LINE)}…` : line
 }
 
+/** FNV-1a 32-bit over the whole text: one pass, no deps, deterministic. */
+export function hashText(text: string): string {
+  let h = 0x811c9dc5
+  for (let k = 0; k < text.length; k += 1) {
+    h ^= text.charCodeAt(k)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0).toString(36)
+}
+
+/**
+ * One pass over `text` that counts every line and keeps only the bounds of the first
+ * `headLines` and last `tailLines`. Memory is O(head + tail) — never one entry per line.
+ */
+function scanLines(text: string, headLines: number, tailLines: number) {
+  const headStart: number[] = []
+  const headEnd: number[] = []
+  const tailStart: number[] = []
+  const tailEnd: number[] = []
+  if (tailLines > 0) {
+    tailStart.length = tailLines
+    tailEnd.length = tailLines
+  }
+  let count = 0
+  let start = 0
+  for (;;) {
+    const nl = text.indexOf("\n", start)
+    const end = nl === -1 ? text.length : nl
+    if (count < headLines) {
+      headStart.push(start)
+      headEnd.push(end)
+    }
+    if (tailLines > 0) {
+      const slot = count % tailLines
+      tailStart[slot] = start
+      tailEnd[slot] = end
+    }
+    count += 1
+    if (nl === -1) break
+    start = nl + 1
+  }
+  return { count, headStart, headEnd, tailStart, tailEnd }
+}
+
+function sliceLines(text: string, starts: number[], ends: number[]): string[] {
+  const out: string[] = []
+  for (let k = 0; k < starts.length; k += 1) out.push(clip(text.slice(starts[k], ends[k])))
+  return out
+}
+
 export function buildStub(name: string, text: string, headLines: number, tailLines: number): string {
-  const lines = text.split("\n")
-  const head = lines.slice(0, headLines).map(clip)
-  const tail = tailLines > 0 ? lines.slice(-tailLines).map(clip) : []
-  const omitted = Math.max(0, lines.length - head.length - tail.length)
+  const { count, headStart, headEnd, tailStart, tailEnd } = scanLines(text, headLines, tailLines)
+  const head = sliceLines(text, headStart, headEnd)
+  // Ring slots wrap once count >= tailLines; read the last `take` lines in order.
+  const take = Math.min(count, tailLines)
+  const orderedTail: string[] = []
+  for (let k = 0; k < take; k += 1) {
+    const slot = (count - take + k) % tailLines
+    orderedTail.push(clip(text.slice(tailStart[slot], tailEnd[slot])))
+  }
+  const omitted = Math.max(0, count - head.length - orderedTail.length)
   const body = [
-    `[pruned] ${name}: ${lines.length} lines / ${text.length} chars removed from this request.`,
+    `[pruned] ${name}: ${count} lines / ${text.length} chars removed from this request.`,
     `Head and tail kept below; re-run the tool if you need the exact full output.`,
     ...head,
     omitted > 0 ? `… [${omitted} lines omitted] …` : "",
-    ...tail,
+    ...orderedTail,
   ]
     .filter((line) => line !== "")
     .join("\n")
@@ -147,13 +204,10 @@ export function buildStub(name: string, text: string, headLines: number, tailLin
 
 /** Tiny stub for results that left the warm window: identity and size only. */
 export function buildColdStub(name: string, text: string, coldLines: number): string {
-  const lines = text.split("\n")
-  const head = lines
-    .slice(0, coldLines)
-    .map(clip)
-    .filter((line) => line.trim() !== "")
+  const { count, headStart, headEnd } = scanLines(text, coldLines, 0)
+  const head = sliceLines(text, headStart, headEnd).filter((line) => line.trim() !== "")
   const body = [
-    `[pruned] ${name}: ${lines.length} lines / ${text.length} chars, cold — re-run if needed.`,
+    `[pruned] ${name}: ${count} lines / ${text.length} chars, cold — re-run if needed.`,
     ...head,
   ].join("\n")
   return body.length > MAX_COLD_STUB ? `${body.slice(0, MAX_COLD_STUB)}…` : body
@@ -211,6 +265,25 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
   const oddViews = new Map<string, number>()
   const oddHead = new Map<string, string>()
   const oddLength = new Map<string, number>()
+  // Recency list: insertion order is least→most recently used. Bounded to MAX_SESSIONS so
+  // a long-lived process does not leak per-session state forever.
+  const sessions = new Map<string, true>()
+
+  const dropSession = (key: string): void => {
+    sessions.delete(key)
+    stubs.delete(key)
+    stubEnd.delete(key)
+    lastCutoff.delete(key)
+    oddViews.delete(key)
+    oddHead.delete(key)
+    oddLength.delete(key)
+  }
+
+  const touch = (key: string): void => {
+    if (sessions.has(key)) sessions.delete(key)
+    sessions.set(key, true)
+    while (sessions.size > MAX_SESSIONS) dropSession(sessions.keys().next().value as string)
+  }
 
   const setStub = (part: AnyPart, stub: string): boolean => {
     try {
@@ -231,7 +304,11 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
   // What a memo entry was built from: position, kind, tool and size. The tool-result key also
   // takes head and tail of the text, so a revert that keeps the size is not handed a stale stub.
   const resultKey = (i: number, j: number, name: string, text: string, chars: number): string =>
-    `${i}:${j}:tool-result:${name}:${chars}:${text.slice(0, 24)}:${text.slice(-24)}`
+    `${i}:${j}:tool-result:${name}:${chars}:${text.slice(0, 24)}:${text.slice(-24)}:${hashText(text)}`
+
+  // Elided payloads: same position and length is not enough, the body itself must match.
+  const elideKey = (i: number, j: number, kind: string, tool: string, field: string, value: string): string =>
+    `${i}:${j}:${kind}:${tool}:${field}:${value.length}:${hashText(value)}`
 
   const keysNow = (i: number, j: number, part: AnyPart | undefined): string[] => {
     if (!part) return []
@@ -250,7 +327,7 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
       const keys: string[] = []
       for (const field of ELIDE[tool] ?? []) {
         const value = input?.[field]
-        if (typeof value === "string" && value.length >= 400) keys.push(`${i}:${j}:${part.type}:${tool}:${field}:${value.length}`)
+        if (typeof value === "string" && value.length >= 400) keys.push(elideKey(i, j, part.type, tool, field, value))
       }
       return keys
     }
@@ -341,7 +418,7 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
           for (const field of fields) {
             const value = input[field]
             if (typeof value !== "string" || value.length < 400) continue
-            const key = `${i}:${j}:${part.type}:${tool}:${field}:${value.length}`
+            const key = elideKey(i, j, part.type, tool, field, value)
             const stub = memo.get(key) ?? (rewrite ? `[elided ${value.length} chars — already applied]` : undefined)
             if (stub === undefined) continue
             try {
@@ -398,9 +475,17 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
     const session = sessionKey.slice(-8)
     const before = sizeOf(messages)
     dbg(`hit agent=${agent} s=${session} messages=${messages.length}`)
+    // No session identity: nothing to key state on, so do not prune and do not create state.
+    // An explicitly empty id is treated the same as absent. (`undefined` is kept legacy: the
+    // unit tests call prune without a session; see NEEDS_SCOPE in the task report.)
+    if (typeof event.sessionID === "string" && event.sessionID.length === 0) {
+      return { action: "ignored", before, after: before, pruned: 0, cold: 0, saved: 0 }
+    }
     if (!opts.agents.includes(agent)) {
       return { action: "ignored", before, after: before, pruned: 0, cold: 0, saved: 0 }
     }
+    // Any request that gets here uses this session; make it the most recently used one.
+    touch(sessionKey)
 
     const finish = (action: PruneAction, applied: number, cold: number): PruneResult => {
       const after = sizeOf(messages)
@@ -496,7 +581,7 @@ export function createPruner(options?: PruneOptions, log?: (line: string) => voi
 
   return {
     prune,
-    totals: () => ({ saved: totalSaved, rewrites, replays, skips }),
+    totals: () => ({ saved: totalSaved, rewrites, replays, skips, sessions: sessions.size }),
     options: opts,
   }
 }
